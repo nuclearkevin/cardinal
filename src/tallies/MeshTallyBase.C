@@ -128,8 +128,11 @@ MeshTallyBase::resetTally()
 {
   TallyBase::resetTally();
 
-  // Erase the OpenMC mesh.
-  openmc::model::meshes.erase(openmc::model::meshes.begin() + _mesh_index);
+  // Erase the OpenMC mesh if we aren't running in random ray mode. If we are, 
+  // then the mesh is managed by the OpenMCProblemBase (which will erase it when 
+  // necessary).
+  if (!_openmc_problem.runRandomRay())
+    openmc::model::meshes.erase(openmc::model::meshes.begin() + _mesh_index);
 }
 
 void
