@@ -592,7 +592,7 @@ OpenMCProblemBase::initialSetup()
         "When attempting to initialize an XDG instance based on the MOOSE [Mesh], XDG reported:\n");
 
     // Build the XDGMesh.
-    openmc::model::meshes.emplace_back(std::make_unique<openmc::XDGMesh>(_xdg_instance));
+    openmc::model::meshes.emplace_back(std::make_unique<openmc::XDGMesh>(_xdg_instance, _scaling));
     _xdg_mesh_index = openmc::model::meshes.size() - 1;
 
     auto mesh_template =
@@ -646,7 +646,7 @@ OpenMCProblemBase::syncSolutions(ExternalProblem::Direction direction)
 
     // Finally, recreate the XDGMesh. Since we restore the old mesh ID we
     // assigned during initialSetup(), we don't need to re-do the cell-under-voxel setup.
-    openmc::model::meshes[_xdg_mesh_index].reset(new openmc::XDGMesh(_xdg_instance));
+    openmc::model::meshes[_xdg_mesh_index].reset(new openmc::XDGMesh(_xdg_instance, _scaling));
     auto mesh_template =
       dynamic_cast<openmc::UnstructuredMesh *>(openmc::model::meshes[_xdg_mesh_index].get());
     mesh_template->set_id(_xdg_mesh_id);
