@@ -24,6 +24,7 @@
 #include "AddTallyAction.h"
 #include "SetupMGXSAction.h"
 #include "AddModelModifiersAction.h"
+#include "UserErrorChecking.h"
 
 #include "OpenMCNuclideDensities.h"
 #include "OpenMCDomainFilterEditor.h"
@@ -39,6 +40,11 @@
 // For random ray settings.
 #include "openmc/random_ray/random_ray.h"
 #include "openmc/random_ray/decomposition_map.h"
+
+// For XDG cell-under-voxel subdivision.
+#include "openmc/random_ray/flat_source_domain.h"
+#include "openmc/geometry.h"
+#include "openmc/universe.h"
 
 InputParameters
 OpenMCProblemBase::validParams()
@@ -137,12 +143,25 @@ OpenMCProblemBase::validParams()
                         "Whether or not statepoints from all timesteps should be kept, and written "
                         "to separate directories. Unused for Steady executioners");
 
+#ifdef ENABLE_XDG
+  params.addParam<bool>(
+      "xdg_cell_under_voxel",
+      false,
+      "Whether the unstructured mesh should be used for cell-under-voxel "
+      "decomposition in the random ray solver. This only works when Cardinal "
+      "has been built with XDG support. This must be set to 'true' to use "
+      "XDG unstructured mesh tallies with the random ray solver.");
+#endif
+
   return params;
 }
 
 OpenMCProblemBase::OpenMCProblemBase(const InputParameters & params)
   : CardinalProblem(params),
     PostprocessorInterface(this),
+#ifdef ENABLE_XDG
+    _xdg_cell_under_voxel(getParam<bool>("xdg_cell_under_voxel")),
+#endif
     _verbose(getParam<bool>("verbose")),
     _reuse_source(getParam<bool>("reuse_source")),
     _specified_scaling(params.isParamSetByUser("scaling")),
@@ -288,6 +307,14 @@ OpenMCProblemBase::OpenMCProblemBase(const InputParameters & params)
       paramError("ifp_generations",
                  "'ifp_generations' must be less than or equal to the number of inactive batches!");
   }
+
+#ifdef ENABLE_XDG
+  if (_xdg_cell_under_voxel && !runRandomRay())
+    paramError(
+      "use_mesh_for_cell_under_voxel",
+      "XDG mesh cell-under-voxel decomposition can only be used when running the "
+      "random ray solver!");
+#endif
 }
 
 OpenMCProblemBase::~OpenMCProblemBase() { openmc_finalize(); }
@@ -538,6 +565,48 @@ OpenMCProblemBase::initialSetup()
   mm_query.queryInto(mm_objs);
   for (const auto & m : mm_objs)
     m->modifyOpenMCModel();
+
+  // Setup for cell-under-element decomposition.
+#ifdef ENABLE_XDG
+  if (_xdg_cell_under_voxel)
+  {
+    auto msh =
+        dynamic_cast<const libMesh::ReplicatedMesh *>(mesh().getMeshPtr());
+    if (!msh)
+      paramError(
+        "use_mesh_for_cell_under_voxel",
+        "XDG mesh cell-under-voxel decomposition can only be used with replicated meshes!");
+    
+
+    // Build the mesh manager and XDG instance.
+    catchXDGError(
+        [&]()
+        {
+          _xdg_mesh_manager = std::make_shared<xdg::LibMeshManager>(msh);
+          _xdg_mesh_manager->init();
+          _xdg_mesh_manager->parse_metadata();
+
+          _xdg_instance = std::make_shared<xdg::XDG>(_xdg_mesh_manager, xdg::RTLibrary::EMBREE);
+          _xdg_instance->prepare_raytracer();
+        },
+        "When attempting to initialize an XDG instance based on the MOOSE [Mesh], XDG reported:\n");
+
+    // Build the XDGMesh.
+    openmc::model::meshes.emplace_back(std::make_unique<openmc::XDGMesh>(_xdg_instance));
+    _xdg_mesh_index = openmc::model::meshes.size() - 1;
+
+    auto mesh_template =
+      dynamic_cast<openmc::UnstructuredMesh *>(openmc::model::meshes[_xdg_mesh_index].get());
+    mesh_template->set_id(-1);
+    mesh_template->output_ = false;
+    _xdg_mesh_id = mesh_template->id();
+
+    // Setup for cell-under-voxel subdivision.
+    auto root_uni_id = openmc::model::universes[openmc::model::root_universe]->id_;
+    openmc::FlatSourceDomain::mesh_domain_map_[_xdg_mesh_id].emplace_back(
+      openmc::Source::DomainType::UNIVERSE, root_uni_id);
+  }
+#endif
 }
 
 void
@@ -546,6 +615,44 @@ OpenMCProblemBase::syncSolutions(ExternalProblem::Direction direction)
   // Always run OpenMC on the first timestep in a steady solve with adaptivity. This
   // ensures that OpenMC runs at least once during each Picard iteration.
   _run_on_adaptivity_cycle |= (timeStep() == 1 && !isTransient());
+
+#ifdef ENABLE_XDG
+  // The mesh may have changed, so we need to reset the XDG instance.
+  if (_xdg_cell_under_voxel && direction == ExternalProblem::Direction::TO_EXTERNAL_APP)
+  {
+    // Clear out the XDGMesh to get rid of the shared pointer associated with the 
+    // XDG instance / mesh manager.
+    openmc::model::meshes[_xdg_mesh_index].reset();
+    // Reset the last shared pointers to finally clear memory.
+    _xdg_instance.reset();
+    _xdg_mesh_manager.reset();
+    openmc::model::mesh_map.erase(_xdg_mesh_id);
+
+    auto msh =
+        dynamic_cast<const libMesh::ReplicatedMesh *>(mesh().getMeshPtr());
+
+    // Recreate the mesh manager and XDG instance.
+    catchXDGError(
+        [&]()
+        {
+          _xdg_mesh_manager = std::make_shared<xdg::LibMeshManager>(msh);
+          _xdg_mesh_manager->init();
+          _xdg_mesh_manager->parse_metadata();
+
+          _xdg_instance = std::make_shared<xdg::XDG>(_xdg_mesh_manager, xdg::RTLibrary::EMBREE);
+          _xdg_instance->prepare_raytracer();
+        },
+        "When attempting to reinitialize an XDG instance based on the MOOSE [Mesh], XDG reported:\n");
+
+    // Finally, recreate the XDGMesh. Since we restore the old mesh ID we
+    // assigned during initialSetup(), we don't need to re-do the cell-under-voxel setup.
+    openmc::model::meshes[_xdg_mesh_index].reset(new openmc::XDGMesh(_xdg_instance));
+    auto mesh_template =
+      dynamic_cast<openmc::UnstructuredMesh *>(openmc::model::meshes[_xdg_mesh_index].get());
+    mesh_template->set_id(_xdg_mesh_id);
+    mesh_template->output_ = false;
+  }
+#endif
 }
 
 bool

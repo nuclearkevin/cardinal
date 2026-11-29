@@ -188,7 +188,9 @@ TallyBase::TallyBase(const InputParameters & parameters)
                    "The random ray solver in OpenMC requires that tallies use "
                    "tracklength estimators! Please set 'estimator' to 'tracklength'.");
     }
-    _estimator = openmc::TallyEstimator::TRACKLENGTH;
+    // Override to collision to fix a bug where OpenMC doesn't 
+    // correctly map source regions to tally domain.
+    _estimator = openmc::TallyEstimator::COLLISION;
   }
   else
   {

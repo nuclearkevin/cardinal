@@ -19,6 +19,8 @@
 #ifdef ENABLE_XDG
 #include "XDGMeshTally.h"
 
+#include "UserErrorChecking.h"
+
 #include "openmc/xdg.h"
 
 registerMooseObject("CardinalApp", XDGMeshTally);
@@ -36,11 +38,26 @@ XDGMeshTally::XDGMeshTally(const InputParameters & parameters) : MeshTallyBase(p
 {
   if (isParamSetByUser("block"))
     paramError("block", "Cannot use subdomain restriction when using XDG mesh tallies!");
+
+  // We can support mesh tallies with the random ray solver is the user
+  // is tallying on the MOOSE [Mesh] and cell-under-voxel subdivision is
+  // enabled in the OpenMCProblemBase.
+  if (_openmc_problem.runRandomRay())
+  {
+    if (!_openmc_problem.xdgCellUnderVoxel() || isParamValid("mesh_template"))
+      mooseError("To use mesh tallies with the random ray solver, your [Problem] must set "
+                 "'xdg_cell_under_voxel = true' AND you must be tallying on the MOOSE [Mesh].");
+  }
 }
 
 unsigned int
 XDGMeshTally::getOpenMCMesh()
 {
+  // We can early-out by returning the XDGMesh managed by the OpenMCProblemBase when
+  // the random ray solver is in use.
+  if (_openmc_problem.runRandomRay())
+    return _openmc_problem.getXDGMeshIndex();
+
   // Create the OpenMC mesh which will be tallied on.
   if (!_mesh_template_filename)
   {

@@ -82,3 +82,16 @@ void checkJointParams(const InputParameters & p,
  * @param[in] descriptor descriptive message for error
  */
 void catchOpenMCError(const int & err, const std::string descriptor);
+
+template <typename T>
+void catchXDGError(T function, const std::string & description)
+{
+  try
+  {
+    function();
+  }
+  catch (const std::exception & e)
+  {
+    mooseError(description, e.what());
+  }
+}
